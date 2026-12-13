@@ -2,7 +2,8 @@ name: Daily US Stock Scanner
 
 on:
   schedule:
-    - cron: '35 22 * * 2-6'
+    # 週二至週六 UTC 23:00 執行（對應台灣時間週二至週六早上 07:00，美股收盤後）
+    - cron: '0 23 * * 2-6'
   workflow_dispatch:
 
 jobs:
