@@ -92,31 +92,45 @@ def load_backup_tickers(filepath="tickers.txt"):
         return [clean_symbol(line) for line in f if line.strip() and not line.startswith("#")]
 
 
-def get_four_index_tickers():
-    all_tickers = []
-    sources = [
-        ("S&P 500", fetch_sp500_tickers),
-        ("Nasdaq-100", fetch_nasdaq100_tickers),
-        ("Dow 30", fetch_dow30_tickers),
-        ("SOX", fetch_sox_tickers),
-    ]
-    for name, fn in sources:
-        try:
-            syms = fn()
-            print(f"[{name}] 取得 {len(syms)} 檔")
-            all_tickers.extend(syms)
-        except Exception as e:
-            print(f"[{name}] 抓取失敗，改由備援名單補足: {e}")
-
-    all_tickers.extend(load_backup_tickers())
+def dedup_tickers(ticker_list):
     deduped = []
     seen = set()
-    for t in all_tickers:
+    for t in ticker_list:
         if t and len(t) <= 6 and t not in seen:
             seen.add(t)
             deduped.append(t)
-
     return deduped
+
+
+def filter_sp500_top150(sp500_tickers, data):
+    metrics = []
+    for ticker in sp500_tickers:
+        try:
+            df = data[ticker] if len(sp500_tickers) > 1 else data
+            if df is None or df.empty:
+                continue
+            sub = df.dropna(subset=["Close", "Volume"]).tail(5)
+            if len(sub) < 5:
+                continue
+            vol_5d = float(sub["Volume"].sum())
+            turnover_5d = float((sub["Close"] * sub["Volume"]).sum())
+            metrics.append({
+                "ticker": ticker,
+                "vol_5d": vol_5d,
+                "turnover_5d": turnover_5d,
+            })
+        except Exception:
+            continue
+
+    if not metrics:
+        return sp500_tickers
+
+    mdf = pd.DataFrame(metrics)
+    top_vol = set(mdf.sort_values("vol_5d", ascending=False).head(150)["ticker"].tolist())
+    top_turnover = set(mdf.sort_values("turnover_5d", ascending=False).head(150)["ticker"].tolist())
+    qualified = [m["ticker"] for m in metrics if m["ticker"] in top_vol and m["ticker"] in top_turnover]
+    print(f"[S&P 500 流動性篩選] 近5日量前150 ∩ 金額前150 -> {len(qualified)} 檔")
+    return qualified
 
 
 def get_chinese_sector(ticker_symbol):
@@ -131,6 +145,8 @@ def get_chinese_sector(ticker_symbol):
 
 
 def analyze_stock(ticker, df):
+    if df is None or df.empty:
+        return None
     df = df.dropna(subset=["Close", "Volume"]).copy()
     if len(df) < 20:
         return None
@@ -141,31 +157,23 @@ def analyze_stock(ticker, df):
     df["VOL_MA10"] = df["Volume"].rolling(window=10).mean()
     df["DIFF"] = df["EMA5"] - df["MA10"]
 
-    # 2. 檢查近 5 個交易日（含當日）內是否發生交叉
+    # 2. 檢查近 5 個交易日（含當日）內是否發生黃金交叉或死亡交叉
     recent_6 = df.tail(6).reset_index()
     if len(recent_6) < 6:
         return None
 
-    date_col = recent_6.columns[0]
-    found_cross = None
+    has_cross = False
     for idx in range(len(recent_6) - 1, 0, -1):
         prev_d = recent_6.loc[idx - 1, "DIFF"]
         curr_d = recent_6.loc[idx, "DIFF"]
         if pd.isna(prev_d) or pd.isna(curr_d):
             continue
 
-        days_ago = (len(recent_6) - 1) - idx
-        cross_date = pd.to_datetime(recent_6.loc[idx, date_col]).strftime("%Y-%m-%d")
-        when_label = "當日" if days_ago == 0 else f"{days_ago}日前 ({cross_date})"
-
-        if prev_d <= 0 and curr_d > 0:
-            found_cross = f"黃金交叉 [{when_label}]"
-            break
-        elif prev_d >= 0 and curr_d < 0:
-            found_cross = f"死亡交叉 [{when_label}]"
+        if (prev_d <= 0 and curr_d > 0) or (prev_d >= 0 and curr_d < 0):
+            has_cross = True
             break
 
-    if not found_cross:
+    if not has_cross:
         return None
 
     # 3. 近 5 個交易日（含當日）內，至少有 1 天的成交量 > 近 10 日平均成交量 * 1.3
@@ -175,18 +183,13 @@ def analyze_stock(ticker, df):
         return None
 
     last_row = df.iloc[-1]
-    max_spike_ratio = (recent_5["Volume"] / recent_5["VOL_MA10"]).max()
 
     return {
         "ticker": ticker.replace("-", "."),
         "raw_ticker": ticker,
         "close": round(float(last_row["Close"]), 2),
-        "ema5": round(float(last_row["EMA5"]), 2),
-        "ma10": round(float(last_row["MA10"]), 2),
         "volume": int(last_row["Volume"]),
         "vol_ma10": int(round(float(last_row["VOL_MA10"]))),
-        "cross": found_cross,
-        "max_spike": round(float(max_spike_ratio), 2),
     }
 
 
@@ -202,43 +205,36 @@ def send_email(results, total_scanned):
     if results:
         rows_html = ""
         for r in results:
-            color = "#d93025" if "黃金交叉" in r["cross"] else "#188038"
             rows_html += f"""
             <tr>
               <td style="padding:8px;border:1px solid #ddd;"><b>{r['ticker']}</b></td>
               <td style="padding:8px;border:1px solid #ddd;">${r['close']:,.2f}</td>
-              <td style="padding:8px;border:1px solid #ddd;">${r['ema5']:,.2f}</td>
-              <td style="padding:8px;border:1px solid #ddd;">${r['ma10']:,.2f}</td>
               <td style="padding:8px;border:1px solid #ddd;">{r['volume']:,}</td>
               <td style="padding:8px;border:1px solid #ddd;">{r['vol_ma10']:,}</td>
               <td style="padding:8px;border:1px solid #ddd;">{r['sector']}</td>
-              <td style="padding:8px;border:1px solid #ddd;color:{color};"><b>{r['cross']}</b> (最高 {r['max_spike']}x)</td>
             </tr>
             """
         body_html = f"""
         <h3>美股四大指數收盤後技術篩選清單</h3>
         <p>
-          <b>掃描範圍：</b>道瓊、費半、那斯達克 100、標普 500 去重複後共 {total_scanned} 檔<br>
-          <b>篩選條件：</b>收盤價計算 5 EMA / 10 MA 近 5 日內有黃金或死亡交叉，且近 5 日內至少 1 天成交量 &gt; 10 日均量 × 1.3
+          <b>掃描範圍：</b>四大指數去重複（標普 500 限近 5 日量與金額均前 150）共 {total_scanned} 檔<br>
+          <b>篩選條件：</b>收盤價計算 5 EMA / 10 MA 近 5 日內有黃金或死亡交叉，且近 5 日內至少 1 天成交量 &gt; 10 日均量 × 1.3（依相同產業分組排列）
         </p>
         <table style="border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;">
           <thead>
             <tr style="background-color:#f2f2f2;">
               <th style="padding:8px;border:1px solid #ddd;">美股代號</th>
               <th style="padding:8px;border:1px solid #ddd;">當日收盤價</th>
-              <th style="padding:8px;border:1px solid #ddd;">5 EMA</th>
-              <th style="padding:8px;border:1px solid #ddd;">10 MA</th>
               <th style="padding:8px;border:1px solid #ddd;">當日成交量</th>
               <th style="padding:8px;border:1px solid #ddd;">近10日平均成交量</th>
               <th style="padding:8px;border:1px solid #ddd;">產業類別</th>
-              <th style="padding:8px;border:1px solid #ddd;">交叉與量能備註</th>
             </tr>
           </thead>
           <tbody>{rows_html}</tbody>
         </table>
         """
     else:
-        body_html = f"<p>今日收盤後，四大指數去重複（共 {total_scanned} 檔）中無同時符合「近 5 日 5 EMA / 10 MA 交叉」與「近 5 日單日成交量 &gt; 10 日均量 1.3 倍」的標的。</p>"
+        body_html = f"<p>今日收盤後，四大指數篩選池（共 {total_scanned} 檔）中無同時符合「近 5 日 5 EMA / 10 MA 交叉」與「近 5 日單日成交量 &gt; 10 日均量 1.3 倍」的標的。</p>"
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
@@ -253,17 +249,51 @@ def send_email(results, total_scanned):
 
 
 def main():
-    tickers = get_four_index_tickers()
-    if not tickers:
+    index_map = {}
+    for name, fn in [
+        ("S&P 500", fetch_sp500_tickers),
+        ("Nasdaq-100", fetch_nasdaq100_tickers),
+        ("Dow 30", fetch_dow30_tickers),
+        ("SOX", fetch_sox_tickers),
+    ]:
+        try:
+            syms = dedup_tickers(fn())
+            print(f"[{name}] 取得 {len(syms)} 檔")
+            index_map[name] = syms
+        except Exception as e:
+            print(f"[{name}] 抓取失敗: {e}")
+            index_map[name] = []
+
+    sp500_raw = index_map.get("S&P 500", [])
+    other_raw = dedup_tickers(
+        index_map.get("Nasdaq-100", [])
+        + index_map.get("Dow 30", [])
+        + index_map.get("SOX", [])
+        + load_backup_tickers()
+    )
+
+    union_for_download = dedup_tickers(sp500_raw + other_raw)
+    if not union_for_download:
         raise RuntimeError("無法取得任何四大指數成分股清單")
 
-    print(f"去重複後共 {len(tickers)} 檔，開始下載近 1 個月日線...")
-    data = yf.download(tickers, period="1mo", interval="1d", group_by="ticker", auto_adjust=False, threads=True)
+    print(f"開始下載近 1 個月日線（共 {len(union_for_download)} 檔）...")
+    data = yf.download(
+        union_for_download,
+        period="1mo",
+        interval="1d",
+        group_by="ticker",
+        auto_adjust=False,
+        threads=True,
+    )
 
+    sp500_qualified = set(filter_sp500_top150(sp500_raw, data)) if sp500_raw else set()
+    final_tickers = dedup_tickers([t for t in sp500_raw if t in sp500_qualified] + other_raw)
+
+    print(f"最終篩選池共 {len(final_tickers)} 檔，開始計算交叉與量能條件...")
     candidates = []
-    for ticker in tickers:
+    for ticker in final_tickers:
         try:
-            df = data[ticker] if len(tickers) > 1 else data
+            df = data[ticker] if len(union_for_download) > 1 else data
             res = analyze_stock(ticker, df)
             if res:
                 candidates.append(res)
@@ -275,8 +305,11 @@ def main():
         item["sector"] = get_chinese_sector(item["raw_ticker"])
         matched.append(item)
 
+    # 相同產業放置一起（未分類排最後），同產業內依代號排序
+    matched.sort(key=lambda x: (x["sector"] == "未分類", x["sector"], x["ticker"]))
+
     print(f"篩選完成，共 {len(matched)} 檔符合條件。")
-    send_email(matched, len(tickers))
+    send_email(matched, len(final_tickers))
 
 
 if __name__ == "__main__":
