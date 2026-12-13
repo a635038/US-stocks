@@ -228,6 +228,7 @@ def analyze_stock(ticker, df):
         "ticker": ticker.replace("-", "."),
         "raw_ticker": ticker,
         "close": round(float(last_row["Close"]), 2),
+        "cross_type": cross_label,
         "note": note,
     }
 
@@ -254,12 +255,13 @@ def send_email(results, total_scanned):
                   </td>
                 </tr>
                 """
+            cross_color = "#c62828" if r["cross_type"] == "黃金" else "#1b5e20"
             rows_html += f"""
             <tr>
               <td style="padding:8px;border:1px solid #ddd;"><b>{r['ticker']}</b></td>
               <td style="padding:8px;border:1px solid #ddd;">${r['close']:,.2f}</td>
               <td style="padding:8px;border:1px solid #ddd;">{r['sector']}</td>
-              <td style="padding:8px;border:1px solid #ddd;">{r['note']}</td>
+              <td style="padding:8px;border:1px solid #ddd;"><span style="color:{cross_color};font-weight:bold;">{r['note']}</span></td>
             </tr>
             """
         body_html = f"""
@@ -288,7 +290,7 @@ def send_email(results, total_scanned):
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
-    msg["From"] = formataddr(("Github-US stocks", gmail_user))
+    msg["From"] = formataddr(("GitHub-US stocks", gmail_user))
     msg["To"] = gmail_user
     msg.attach(MIMEText(body_html, "html", "utf-8"))
 
