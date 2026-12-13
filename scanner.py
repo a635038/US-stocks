@@ -108,7 +108,6 @@ def get_four_index_tickers():
         except Exception as e:
             print(f"[{name}] 抓取失敗，改由備援名單補足: {e}")
 
-    # 合併備援清單（若存在）並去重複、過濾明顯非股票格式
     all_tickers.extend(load_backup_tickers())
     deduped = []
     seen = set()
