@@ -4,6 +4,7 @@ import smtplib
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import formataddr
 import pandas as pd
 import requests
 import yfinance as yf
@@ -102,11 +103,27 @@ def dedup_tickers(ticker_list):
     return deduped
 
 
-def filter_sp500_top150(sp500_tickers, data):
+def extract_ticker_df(data, ticker, total_tickers):
+    if data is None or data.empty:
+        return None
+    if total_tickers == 1 and not isinstance(data.columns, pd.MultiIndex):
+        return data
+    if isinstance(data.columns, pd.MultiIndex):
+        lvl0 = set(data.columns.get_level_values(0))
+        lvl1 = set(data.columns.get_level_values(1))
+        if ticker in lvl0:
+            return data[ticker]
+        if ticker in lvl1:
+            return data.xs(ticker, axis=1, level=1)
+        return None
+    return data[ticker] if ticker in data.columns else None
+
+
+def filter_sp500_top150(sp500_tickers, data, total_tickers):
     metrics = []
     for ticker in sp500_tickers:
         try:
-            df = data[ticker] if len(sp500_tickers) > 1 else data
+            df = extract_ticker_df(data, ticker, total_tickers)
             if df is None or df.empty:
                 continue
             sub = df.dropna(subset=["Close", "Volume"]).tail(5)
@@ -157,23 +174,37 @@ def analyze_stock(ticker, df):
     df["VOL_MA10"] = df["Volume"].rolling(window=10).mean()
     df["DIFF"] = df["EMA5"] - df["MA10"]
 
-    # 2. 檢查近 5 個交易日（含當日）內是否發生黃金交叉或死亡交叉
+    # 2. 檢查近 5 個交易日（含當日）內是否發生黃金交叉或死亡交叉（需 6 筆資料形成 5 個日變動）
     recent_6 = df.tail(6).reset_index()
     if len(recent_6) < 6:
         return None
 
-    has_cross = False
-    for idx in range(len(recent_6) - 1, 0, -1):
+    date_col = recent_6.columns[0]
+    last_pos_in_recent6 = len(recent_6) - 1
+
+    cross_label = None
+    cross_date_str = ""
+    days_ago = None
+
+    # 從最近一天往回找近 5 個交易日內最近一次交叉
+    for idx in range(last_pos_in_recent6, 0, -1):
         prev_d = recent_6.loc[idx - 1, "DIFF"]
         curr_d = recent_6.loc[idx, "DIFF"]
         if pd.isna(prev_d) or pd.isna(curr_d):
             continue
 
-        if (prev_d <= 0 and curr_d > 0) or (prev_d >= 0 and curr_d < 0):
-            has_cross = True
+        if prev_d <= 0 and curr_d > 0:
+            cross_label = "黃金"
+            cross_date_str = pd.to_datetime(recent_6.loc[idx, date_col]).strftime("%m/%d")
+            days_ago = last_pos_in_recent6 - idx
+            break
+        elif prev_d >= 0 and curr_d < 0:
+            cross_label = "死亡"
+            cross_date_str = pd.to_datetime(recent_6.loc[idx, date_col]).strftime("%m/%d")
+            days_ago = last_pos_in_recent6 - idx
             break
 
-    if not has_cross:
+    if not cross_label:
         return None
 
     # 3. 近 5 個交易日（含當日）內，至少有 1 天的成交量 > 近 10 日平均成交量 * 1.3
@@ -182,14 +213,22 @@ def analyze_stock(ticker, df):
     if not vol_cond:
         return None
 
+    # 4. 計算近 5 個交易日最高成交量與 10 日平均成交量的倍數 (X.XX)
+    max_vol_row = recent_5.loc[recent_5["Volume"].idxmax()]
+    max_vol = float(max_vol_row["Volume"])
+    vol_ma10_at_max = float(max_vol_row["VOL_MA10"]) if pd.notna(max_vol_row["VOL_MA10"]) else 0.0
     last_row = df.iloc[-1]
+    fallback_ma10 = float(last_row["VOL_MA10"]) if pd.notna(last_row["VOL_MA10"]) else 0.0
+    denom_ma10 = vol_ma10_at_max if vol_ma10_at_max > 0 else fallback_ma10
+
+    vol_ratio = (max_vol / denom_ma10) if denom_ma10 > 0 else 0.0
+    note = f"{cross_date_str} {days_ago}日前{cross_label}交叉/成交量{vol_ratio:.2f}"
 
     return {
         "ticker": ticker.replace("-", "."),
         "raw_ticker": ticker,
         "close": round(float(last_row["Close"]), 2),
-        "volume": int(last_row["Volume"]),
-        "vol_ma10": int(round(float(last_row["VOL_MA10"]))),
+        "note": note,
     }
 
 
@@ -204,41 +243,52 @@ def send_email(results, total_scanned):
 
     if results:
         rows_html = ""
+        current_sector = None
         for r in results:
+            if r["sector"] != current_sector:
+                current_sector = r["sector"]
+                rows_html += f"""
+                <tr style="background-color:#e9eff7;">
+                  <td colspan="4" style="padding:8px;border:1px solid #ddd;font-weight:bold;color:#1f3a5f;">
+                    【{current_sector}】
+                  </td>
+                </tr>
+                """
             rows_html += f"""
             <tr>
               <td style="padding:8px;border:1px solid #ddd;"><b>{r['ticker']}</b></td>
               <td style="padding:8px;border:1px solid #ddd;">${r['close']:,.2f}</td>
-              <td style="padding:8px;border:1px solid #ddd;">{r['volume']:,}</td>
-              <td style="padding:8px;border:1px solid #ddd;">{r['vol_ma10']:,}</td>
               <td style="padding:8px;border:1px solid #ddd;">{r['sector']}</td>
+              <td style="padding:8px;border:1px solid #ddd;">{r['note']}</td>
             </tr>
             """
         body_html = f"""
         <h3>美股四大指數收盤後技術篩選清單</h3>
         <p>
-          <b>掃描範圍：</b>四大指數去重複（標普 500 限近 5 日量與金額均前 150）共 {total_scanned} 檔<br>
-          <b>篩選條件：</b>收盤價計算 5 EMA / 10 MA 近 5 日內有黃金或死亡交叉，且近 5 日內至少 1 天成交量 &gt; 10 日均量 × 1.3（依相同產業分組排列）
+          <b>掃描範圍：</b>四大指數去重複（標普 500 限近 5 日成交量與成交金額均前 150）共 {total_scanned} 檔<br>
+          <b>篩選條件：</b>收盤價計算 5 EMA / 10 MA 近 5 日內有黃金或死亡交叉，且近 5 日內至少 1 天成交量 &gt; 10 日均量 × 1.3（相同產業集中排列）
         </p>
         <table style="border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;">
           <thead>
             <tr style="background-color:#f2f2f2;">
               <th style="padding:8px;border:1px solid #ddd;">美股代號</th>
               <th style="padding:8px;border:1px solid #ddd;">當日收盤價</th>
-              <th style="padding:8px;border:1px solid #ddd;">當日成交量</th>
-              <th style="padding:8px;border:1px solid #ddd;">近10日平均成交量</th>
               <th style="padding:8px;border:1px solid #ddd;">產業類別</th>
+              <th style="padding:8px;border:1px solid #ddd;">備註</th>
             </tr>
           </thead>
           <tbody>{rows_html}</tbody>
         </table>
         """
     else:
-        body_html = f"<p>今日收盤後，四大指數篩選池（共 {total_scanned} 檔）中無同時符合「近 5 日 5 EMA / 10 MA 交叉」與「近 5 日單日成交量 &gt; 10 日均量 1.3 倍」的標的。</p>"
+        body_html = (
+            f"<p>今日收盤後，四大指數篩選池（共 {total_scanned} 檔）中無同時符合"
+            f"「近 5 日 5 EMA / 10 MA 黃金或死亡交叉」與「近 5 日單日成交量 &gt; 10 日均量 1.3 倍」的標的。</p>"
+        )
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
-    msg["From"] = gmail_user
+    msg["From"] = formataddr(("Github-US stocks", gmail_user))
     msg["To"] = gmail_user
     msg.attach(MIMEText(body_html, "html", "utf-8"))
 
@@ -286,14 +336,14 @@ def main():
         threads=True,
     )
 
-    sp500_qualified = set(filter_sp500_top150(sp500_raw, data)) if sp500_raw else set()
+    sp500_qualified = set(filter_sp500_top150(sp500_raw, data, len(union_for_download))) if sp500_raw else set()
     final_tickers = dedup_tickers([t for t in sp500_raw if t in sp500_qualified] + other_raw)
 
     print(f"最終篩選池共 {len(final_tickers)} 檔，開始計算交叉與量能條件...")
     candidates = []
     for ticker in final_tickers:
         try:
-            df = data[ticker] if len(union_for_download) > 1 else data
+            df = extract_ticker_df(data, ticker, len(union_for_download))
             res = analyze_stock(ticker, df)
             if res:
                 candidates.append(res)
