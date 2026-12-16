@@ -207,9 +207,9 @@ def analyze_stock(ticker, df):
     if not cross_label:
         return None
 
-    # 3. 近 5 個交易日（含當日）內，至少有 1 天的成交量 > 近 10 日平均成交量 * 1.3
+    # 3. 近 5 個交易日（含當日）內，至少有 1 天的成交量 > 近 10 日平均成交量 * 1.5
     recent_5 = df.tail(5)
-    vol_cond = (recent_5["Volume"] > (recent_5["VOL_MA10"] * 1.3)).any()
+    vol_cond = (recent_5["Volume"] > (recent_5["VOL_MA10"] * 1.5)).any()
     if not vol_cond:
         return None
 
@@ -233,12 +233,22 @@ def analyze_stock(ticker, df):
     }
 
 
+def make_recipient_alias(email_addr):
+    # 使用 Gmail +別名避免 From 與 To 完全一致導致介面顯示為 "me"
+    if "@" in email_addr:
+        local, domain = email_addr.split("@", 1)
+        if "+" not in local:
+            return f"{local}+scanner@{domain}"
+    return email_addr
+
+
 def send_email(results, total_scanned):
     gmail_user = os.environ.get("GMAIL_USER")
     gmail_pass = os.environ.get("GMAIL_APP_PASSWORD")
     if not gmail_user or not gmail_pass:
         raise ValueError("缺少 GMAIL_USER 或 GMAIL_APP_PASSWORD 環境變數")
 
+    recipient_addr = make_recipient_alias(gmail_user)
     today_str = datetime.utcnow().strftime("%Y-%m-%d")
     subject = f"美股四大指數盤後篩選 ({today_str}) - {len(results)} 檔符合"
 
@@ -268,7 +278,7 @@ def send_email(results, total_scanned):
         <h3>美股四大指數收盤後技術篩選清單</h3>
         <p>
           <b>掃描範圍：</b>四大指數去重複（標普 500 限近 5 日成交量與成交金額均前 150）共 {total_scanned} 檔<br>
-          <b>篩選條件：</b>收盤價計算 5 EMA / 10 MA 近 5 日內有黃金或死亡交叉，且近 5 日內至少 1 天成交量 &gt; 10 日均量 × 1.3（相同產業集中排列）
+          <b>篩選條件：</b>收盤價計算 5 EMA / 10 MA 近 5 日內有黃金或死亡交叉，且近 5 日內至少 1 天成交量 &gt; 10 日均量 × 1.5（相同產業集中排列）
         </p>
         <table style="border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;">
           <thead>
@@ -285,18 +295,18 @@ def send_email(results, total_scanned):
     else:
         body_html = (
             f"<p>今日收盤後，四大指數篩選池（共 {total_scanned} 檔）中無同時符合"
-            f"「近 5 日 5 EMA / 10 MA 黃金或死亡交叉」與「近 5 日單日成交量 &gt; 10 日均量 1.3 倍」的標的。</p>"
+            f"「近 5 日 5 EMA / 10 MA 黃金或死亡交叉」與「近 5 日單日成交量 &gt; 10 日均量 1.5 倍」的標的。</p>"
         )
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
-    msg["From"] = formataddr(("GitHub-US stocks", gmail_user))
-    msg["To"] = gmail_user
+    msg["From"] = formataddr(("Github-US stock", gmail_user))
+    msg["To"] = recipient_addr
     msg.attach(MIMEText(body_html, "html", "utf-8"))
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
         server.login(gmail_user, gmail_pass)
-        server.sendmail(gmail_user, [gmail_user], msg.as_string())
+        server.sendmail(gmail_user, [recipient_addr], msg.as_string())
     print("Email 已成功寄出！")
 
 
