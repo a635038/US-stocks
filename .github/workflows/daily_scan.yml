@@ -31,4 +31,15 @@ jobs:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           TZ: Asia/Taipei
-        run: python scanner.py
+        run: |
+          if [ -f "scanner.py" ]; then
+            python scanner.py
+          else
+            PY_FILE=$(find . -maxdepth 2 -name "*.py" | head -n 1)
+            if [ -z "$PY_FILE" ]; then
+              echo "找不到任何 .py 腳本，請確認倉庫中已建立 Python 檔案"
+              exit 1
+            fi
+            echo "未找到 scanner.py，改執行: $PY_FILE"
+            python "$PY_FILE"
+          fi
